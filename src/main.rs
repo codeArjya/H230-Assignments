@@ -1,47 +1,130 @@
-// Takes ownership of a player's session ID (our "core resource").
-// `String` does NOT implement `Copy`, so calling this function MOVES
-// the string in. The caller's original binding is invalidated afterward.
-fn process_session_id(session_id: String) -> usize {
-    println!("  [process_session_id] processing: {session_id}");
-    session_id.len()
+// A generic singly linked list for the game server. In the server it will
+// hold things that join and leave in order: connected players, entities in
+// a zone, queued events, etc.
+
+/// A single node: owns its element and (optionally) the next node.
+struct Node<T> {
+    element: T,
+    next: Option<Box<Node<T>>>,
 }
 
-// Works with a room's capacity limit (our "system parameter").
-// `i32` DOES implement `Copy`, so calling this function copies the
-// 4-byte value in. The caller's original binding stays valid afterward.
-fn validate_capacity(capacity: i32) -> bool {
-    println!("  [validate_capacity] validating: {capacity}");
-    capacity > 0 && capacity <= 64
+/// The linked list itself. Owns the whole chain through `head`.
+pub struct LinkedList<T> {
+    head: Option<Box<Node<T>>>,
+    len: usize,
+}
+
+impl<T> LinkedList<T> {
+    /// Creates an empty list.
+    pub fn new() -> Self {
+        LinkedList { head: None, len: 0 }
+    }
+
+    /// Adds an element to the END of the list (preserves join order).
+    pub fn add(&mut self, element: T) {
+        let new_node = Box::new(Node { element, next: None });
+
+        // Walk a mutable cursor to the empty `next` slot at the tail.
+        let mut cursor = &mut self.head;
+        while cursor.is_some() {
+            cursor = &mut cursor.as_mut().unwrap().next;
+        }
+        *cursor = Some(new_node);
+        self.len += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrowing iterator so we can read the list without consuming it.
+    pub fn iter(&self) -> Iter<'_, T> {
+        Iter {
+            next: self.head.as_deref(),
+        }
+    }
+}
+
+pub struct Iter<'a, T> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next.map(|node| {
+            self.next = node.next.as_deref();
+            &node.element
+        })
+    }
+}
+
+/// Frees every node when the list goes out of scope.
+///
+/// We unlink nodes one at a time in a loop. Each node is dropped (along
+/// with its element) at the end of its iteration, and its `next` has
+/// already been taken, so no node ever triggers a deep chain of nested
+/// drops. The compiler-generated drop for `Option<Box<Node<T>>>` would
+/// recurse once per node and could overflow the stack on a long list.
+impl<T> Drop for LinkedList<T> {
+    fn drop(&mut self) {
+        let mut current = self.head.take();
+        while let Some(mut node) = current {
+            current = node.next.take();
+            // `node` is dropped here: its element is dropped and its
+            // heap allocation is freed.
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Demo with a game-server type. Its Drop prints, so you can SEE every
+// element being freed when the list goes out of scope.
+// ---------------------------------------------------------------------
+
+struct GameEntity {
+    id: u32,
+    name: String,
+}
+
+impl Drop for GameEntity {
+    fn drop(&mut self) {
+        println!("  dropping entity #{} ({})", self.id, self.name);
+    }
 }
 
 fn main() {
-    println!("--- String (session_id) ---");
-    let session_id = String::from("session-a1b2c3");
-    let len = process_session_id(session_id);
-    // `session_id` was moved into process_session_id above.
-    // It is no longer valid here. Uncommenting the next line fails to compile because the ownership has been moved.
-    // println!("still have: {session_id}");
-    println!("  session id length was: {len}");
-    println!("  -> OBSERVATION: after the call, the original `session_id`/ 
-    \n\t variable can no longer be used. Ownership moved into/
-    \n\t process_session_id, so the compiler invalidated it here.");
+    println!("--- Entities in a zone ---");
+    {
+        let mut zone: LinkedList<GameEntity> = LinkedList::new();
+        println!("new list empty? {}", zone.is_empty());
 
-    // If we need to keep using the original, we must clone it explicitly
-    // *before* the call — this is a visible, deliberate heap allocation.
-    let session_id_2 = String::from("session-d4e5f6");
-    let _len2 = process_session_id(session_id_2.clone());
-    println!("  still valid after cloning: {session_id_2}");
+        zone.add(GameEntity { id: 1, name: String::from("alice") });
+        zone.add(GameEntity { id: 2, name: String::from("bob") });
+        zone.add(GameEntity { id: 3, name: String::from("goblin") });
 
-    println!("\n--- i32 (capacity) ---");
-    let capacity: i32 = 32;
-    let is_valid = validate_capacity(capacity);
-    println!("  capacity is still usable here: {capacity}");
-    println!("  is_valid: {is_valid}");
-    println!("  -> OBSERVATION: after the call, `capacity` is still valid/
-     \n\t and unchanged. validate_capacity received a bitwise/ 
-     \n\t copy, not the original binding, so nothing was moved.");
+        println!("list length: {}", zone.len());
+        for entity in zone.iter() {
+            println!("  entity #{}: {}", entity.id, entity.name);
+        }
 
-    // We can even reuse it again immediately, no clone needed.
-    let is_valid_again = validate_capacity(capacity);
-    println!("  called again with the same variable, no issue: {is_valid_again}");
+        println!("leaving scope, list will be dropped...");
+    } // `zone` dropped here: every node and entity is freed in order.
+    println!("scope ended\n");
+
+    println!("--- Large list (no stack overflow) ---");
+    {
+        let mut ticks: LinkedList<u32> = LinkedList::new();
+        // Kept modest because add() walks to the tail (O(n) per call).
+        for i in 0..20_000 {
+            ticks.add(i);
+        }
+        println!("built list of {} elements", ticks.len());
+    } // dropped iteratively, so no deep recursion
+    println!("large list dropped cleanly");
 }
